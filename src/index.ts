@@ -6,6 +6,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Elysia } from "elysia";
 import {
   currentPlatform,
@@ -381,21 +382,12 @@ class ProviderImpl implements AIAgentProvider {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    try {
-      const proc = Bun.spawnSync([cliBin(), "--version"], {
-        timeout: 5000,
-        stdout: "pipe",
-        stderr: "ignore",
-      });
-      if (proc.exitCode === 0)
-        return {
-          ok: true,
-          message: `${DISPLAY} ${proc.stdout.toString().trim()}`,
-        };
-      return { ok: false, message: `${DISPLAY} not available` };
-    } catch {
+    if (!resolveCli(CLI_COMMAND))
       return { ok: false, message: `${DISPLAY} not installed` };
-    }
+    const version = await getCliVersion();
+    return version
+      ? { ok: true, message: `${DISPLAY} ${version}` }
+      : { ok: false, message: `${DISPLAY} not available` };
   }
 
   getCapabilities() {
@@ -474,22 +466,53 @@ const INSTALL_HINT =
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
-function getCliVersion(): string | null {
+function getCliVersion(): Promise<string | null> {
   return cliVersion(CLI_COMMAND);
 }
 
 /**
- * Install/readiness state for the provider picker and `vibe ai list`
- * (BOFF-33913). Only checks the CLI; sign-in problems surface as errors with
- * the next step when a prompt is sent.
+ * Where `goose configure` writes its settings: `%APPDATA%\\Block\\goose\\config`
+ * on Windows, otherwise `$XDG_CONFIG_HOME/goose` (default `~/.config/goose`).
  */
-export function providerReadiness(host: VendorCliEnv = hostEnv()): {
+export function gooseConfigPath(host: VendorCliEnv): string {
+  if (host.platform === "win32") {
+    const appData = host.env.APPDATA || join(host.home, "AppData", "Roaming");
+    return join(appData, "Block", "goose", "config", "config.yaml");
+  }
+  const base = host.env.XDG_CONFIG_HOME || join(host.home, ".config");
+  return join(base, "goose", "config.yaml");
+}
+
+/**
+ * The provider goose will use: GOOSE_PROVIDER in the agent's environment,
+ * else the `GOOSE_PROVIDER:` entry of its config file. Null when goose has
+ * not been configured, which makes every prompt fail.
+ */
+export function gooseConfiguredProvider(host: VendorCliEnv): string | null {
+  const fromEnv = host.env.GOOSE_PROVIDER?.trim();
+  if (fromEnv) return fromEnv;
+  const text = host.readText?.(gooseConfigPath(host)) ?? null;
+  if (!text) return null;
+  const m =
+    /^GOOSE_PROVIDER:[ \t]*["']?([^"'#\r\n]+?)["']?[ \t]*(?:#.*)?$/m.exec(text);
+  return m?.[1]?.trim() || null;
+}
+
+/**
+ * Install/readiness state for the provider picker and `vibe ai list`
+ * (BOFF-33913): the CLI must run and have a model provider configured.
+ * A wrong API key still surfaces as an error with the next step when a
+ * prompt is sent.
+ */
+export async function providerReadiness(
+  host: VendorCliEnv = hostEnv(),
+): Promise<{
   installed: boolean;
   ready: boolean;
   version?: string;
   message: string;
   nextStep?: string;
-} {
+}> {
   const bin = resolveCli(CLI_COMMAND, host);
   if (!bin) {
     return {
@@ -499,7 +522,7 @@ export function providerReadiness(host: VendorCliEnv = hostEnv()): {
       nextStep: `Run \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites). By hand: ${INSTALL_HINT}`,
     };
   }
-  const version = cliVersion(CLI_COMMAND, host);
+  const version = await cliVersion(CLI_COMMAND, host);
   if (!version) {
     return {
       installed: true,
@@ -508,11 +531,22 @@ export function providerReadiness(host: VendorCliEnv = hostEnv()): {
       nextStep: "Reinstall it with `vibe ai install goose`.",
     };
   }
+  const provider = gooseConfiguredProvider(host);
+  if (!provider) {
+    return {
+      installed: true,
+      ready: false,
+      version,
+      message: `${DISPLAY} ${version} is installed but has no model provider configured.`,
+      nextStep:
+        "Run `goose configure` in a terminal on this machine to choose a provider and model (or start the agent with GOOSE_PROVIDER, GOOSE_MODEL and that provider's API key), then press Check again.",
+    };
+  }
   return {
     installed: true,
     ready: true,
     version,
-    message: `${DISPLAY} ${version}`,
+    message: `${DISPLAY} ${version} (${provider})`,
   };
 }
 
@@ -575,11 +609,11 @@ export async function installCli(
 
 export function createPrereqsRoutes(
   install: () => InstallOutcome | Promise<InstallOutcome> = installCli,
-  version: () => string | null = getCliVersion,
+  version: () => string | null | Promise<string | null> = getCliVersion,
 ) {
   return new Elysia({ prefix: "/prereqs" })
-    .get("/status", () => {
-      const found = version();
+    .get("/status", async () => {
+      const found = await version();
       return {
         satisfied: Boolean(found),
         missing: found
@@ -595,10 +629,10 @@ export function createPrereqsRoutes(
       };
     })
     .post("/install", async () => {
-      if (version())
+      if (await version())
         return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
       const outcome = await install();
-      if (outcome.ok && !version()) {
+      if (outcome.ok && !(await version())) {
         return prereqInstallResult(CLI_COMMAND, {
           ok: false,
           message: `${outcome.message} finished, but the ${CLI_COMMAND} command is still not found.`,

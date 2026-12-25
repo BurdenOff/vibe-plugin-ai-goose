@@ -6,19 +6,31 @@ import {
   CLI_ARGS_FN,
   createPlugin,
   createPrereqsRoutes,
+  gooseConfigPath,
+  gooseConfiguredProvider,
   providerReadiness,
 } from "../index.js";
 import type { VendorCliEnv } from "../vendor-cli.js";
 
 const BIN = "/usr/bin/goose";
 
-function host(version: string | null, present = true): VendorCliEnv {
+const CONFIGURED = "GOOSE_PROVIDER: anthropic\nGOOSE_MODEL: claude-sonnet-4\n";
+
+function host(
+  version: string | null,
+  present = true,
+  config: string | null = CONFIGURED,
+  overrides: Partial<VendorCliEnv> = {},
+): VendorCliEnv {
   return {
     platform: "linux",
     env: { PATH: "/usr/bin" },
     home: "/home/u",
     execPath: "/usr/bin/bun",
     exists: (p) => present && p === BIN,
+    readText: (p) =>
+      p === join("/home/u", ".config", "goose", "config.yaml") ? config : null,
+    ...overrides,
     run: () =>
       version === null
         ? { exitCode: 1, stdout: "", stderr: "boom" }
@@ -99,20 +111,65 @@ describe("goose CLI arguments (BOFF-33913)", () => {
 });
 
 describe("goose readiness", () => {
-  it("is ready when the CLI runs", () => {
-    expect(providerReadiness(host("1.64.0"))).toMatchObject({
+  it("is ready when the CLI runs", async () => {
+    expect(await providerReadiness(host("1.64.0"))).toMatchObject({
       installed: true,
       ready: true,
     });
   });
 
-  it("names the install step when the CLI is missing or broken", () => {
-    const missing = providerReadiness(host(null, false));
+  it("names the install step when the CLI is missing or broken", async () => {
+    const missing = await providerReadiness(host(null, false));
     expect(missing.installed).toBe(false);
     expect(missing.nextStep).toContain("vibe ai install goose");
-    const broken = providerReadiness(host(null));
+    const broken = await providerReadiness(host(null));
     expect(broken).toMatchObject({ installed: true, ready: false });
     expect(broken.nextStep).toBeTruthy();
+  });
+
+  it("is not ready until a model provider is configured", async () => {
+    const bare = await providerReadiness(host("1.64.0", true, null));
+    expect(bare).toMatchObject({ installed: true, ready: false });
+    expect(bare.nextStep).toContain("goose configure");
+    const ok = await providerReadiness(host("1.64.0"));
+    expect(ok.message).toContain("(anthropic)");
+  });
+
+  it("reads GOOSE_PROVIDER from the environment or the config file", () => {
+    expect(
+      gooseConfiguredProvider(
+        host("1", true, null, { env: { GOOSE_PROVIDER: "openai" } }),
+      ),
+    ).toBe("openai");
+    expect(
+      gooseConfiguredProvider(
+        host("1", true, 'GOOSE_MODEL: x\nGOOSE_PROVIDER: "ollama" # local\n'),
+      ),
+    ).toBe("ollama");
+    expect(gooseConfiguredProvider(host("1", true, "GOOSE_MODEL: x\n"))).toBe(
+      null,
+    );
+    expect(
+      gooseConfigPath(
+        host("1", true, null, {
+          platform: "win32",
+          env: { APPDATA: "C:/Users/u/AppData/Roaming" },
+        }),
+      ),
+    ).toBe(
+      join(
+        "C:/Users/u/AppData/Roaming",
+        "Block",
+        "goose",
+        "config",
+        "config.yaml",
+      ),
+    );
+    expect(
+      gooseConfigPath(
+        host("1", true, null, { env: { XDG_CONFIG_HOME: "/x" } }),
+      ),
+    ).toBe(join("/x", "goose", "config.yaml"));
   });
 });
 

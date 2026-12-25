@@ -6,7 +6,25 @@
  */
 
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Elysia } from "elysia";
+import {
+  currentPlatform,
+  installBinary,
+  type BinaryDownload,
+  type ToolPlatform,
+} from "@vibecontrols/plugin-sdk/install";
+import {
+  cliFailureMessage,
+  cliVersion,
+  hostEnv,
+  prereqInstallResult,
+  resolveCli,
+  runCliPrompt,
+  type CliErrorHint,
+  type InstallOutcome,
+  type VendorCliEnv,
+} from "./vendor-cli.js";
 import type {
   HostServices,
   VibePlugin,
@@ -148,25 +166,20 @@ function platformExeName(base: string): string {
   return process.platform === "win32" ? `${base}.exe` : base;
 }
 
-function resolveCliBin(): string {
-  const found =
-    typeof Bun !== "undefined" && typeof Bun.which === "function"
-      ? Bun.which(CLI_COMMAND, { PATH: process.env.PATH })
-      : null;
-  if (found) return found;
-  return platformExeName(CLI_COMMAND);
+/**
+ * Resolved on every use, not once at load: a CLI installed by
+ * `/prereqs/install` (often into `~/.bun/bin`, which may not be on the
+ * agent's PATH) is found without a restart (BOFF-33913).
+ */
+function cliBin(): string {
+  return resolveCli(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
 }
-const CLI_BIN = resolveCliBin();
 
 const DISPLAY = "Goose";
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["cli"];
-// Block Goose installs a binary via its official curl script. It defaults to
-// the user-writable $HOME/.local/bin (no sudo) and `CONFIGURE=false` keeps it
-// non-interactive. https://block.github.io/goose/docs/getting-started/installation
+// The goose CLI is a release binary (see GOOSE_DOWNLOADS).
 const CLI_INSTALL_KIND = "binary" as const;
-const GOOSE_INSTALL_URL =
-  "https://github.com/block/goose/releases/download/stable/download_cli.sh";
 
 interface ManagedSession {
   id: string;
@@ -267,19 +280,24 @@ class ProviderImpl implements AIAgentProvider {
 
     try {
       const args = CLI_ARGS_FN(session.config, fullPrompt);
-      const proc = Bun.spawn([CLI_BIN, ...args], {
-        stdout: "pipe",
-        stderr: "pipe",
+      const result = await runCliPrompt([cliBin(), ...args], {
         cwd: session.config.workingDirectory || process.cwd(),
-        timeout: 300_000,
+        timeoutMs: PROMPT_TIMEOUT_MS,
       });
-      const stdout = await new Response(proc.stdout).text();
-      const stderr = await new Response(proc.stderr).text();
-      const exitCode = await proc.exited;
+      const { stdout, stderr, exitCode } = result;
       const durationMs = Date.now() - startTime;
 
-      if (exitCode !== 0 && !stdout)
-        throw new Error(`${DISPLAY} exited with code ${exitCode}: ${stderr}`);
+      // A non-zero exit is an error even when the CLI printed something:
+      // sign-in and setup failures used to come back as the model's answer.
+      if (exitCode !== 0 || result.timedOut)
+        throw new Error(
+          cliFailureMessage(
+            DISPLAY,
+            result,
+            CLI_ERROR_HINTS,
+            PROMPT_TIMEOUT_MS,
+          ),
+        );
       const content = stdout.trim() || stderr.trim();
       const inputTokens = Math.ceil(fullPrompt.length / 4);
       const outputTokens = Math.ceil(content.length / 4);
@@ -364,21 +382,12 @@ class ProviderImpl implements AIAgentProvider {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    try {
-      const proc = Bun.spawnSync([CLI_BIN, "--version"], {
-        timeout: 5000,
-        stdout: "pipe",
-        stderr: "ignore",
-      });
-      if (proc.exitCode === 0)
-        return {
-          ok: true,
-          message: `${DISPLAY} ${proc.stdout.toString().trim()}`,
-        };
-      return { ok: false, message: `${DISPLAY} not available` };
-    } catch {
+    if (!resolveCli(CLI_COMMAND))
       return { ok: false, message: `${DISPLAY} not installed` };
-    }
+    const version = await getCliVersion();
+    return version
+      ? { ok: true, message: `${DISPLAY} ${version}` }
+      : { ok: false, message: `${DISPLAY} not available` };
   }
 
   getCapabilities() {
@@ -402,6 +411,9 @@ class ProviderImpl implements AIAgentProvider {
   getPrereqApiPrefix(): string {
     return API_PREFIX;
   }
+  async getReadiness() {
+    return providerReadiness();
+  }
   getMode(): ProviderMode {
     return "cli";
   }
@@ -412,147 +424,223 @@ class ProviderImpl implements AIAgentProvider {
 
 // ── CLI Args Builder ─────────────────────────────────────────────────────
 
-function CLI_ARGS_FN(_config: AISessionConfig, prompt: string): string[] {
-  return ["run", "--text", prompt];
+/**
+ * `goose run --text` runs one prompt; `--no-session` keeps it out of the
+ * session list and `--quiet` prints only the answer.
+ */
+export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
+  return [
+    "run",
+    "--no-session",
+    "--quiet",
+    ...(config.model ? ["--model", config.model] : []),
+    "--text",
+    prompt,
+  ];
 }
+
+/** Longest a one-shot prompt may run before it is stopped. */
+const PROMPT_TIMEOUT_MS = 300_000;
+
+/** Known failure causes and what the user should do (BOFF-33913). */
+const CLI_ERROR_HINTS: CliErrorHint[] = [
+  {
+    match: /no provider configured|goose configure/i,
+    nextStep:
+      "Run `goose configure` in a terminal to choose a provider and model, or give the agent GOOSE_PROVIDER and GOOSE_MODEL plus that provider's API key.",
+  },
+  {
+    match: /unauthori[sz]ed|invalid api key|\b401\b/i,
+    nextStep:
+      "Check the API key of the provider Goose uses (`goose configure`).",
+  },
+  {
+    match: /could not be started|not found in \$PATH|ENOENT/i,
+    nextStep: `Install it with \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites).`,
+  },
+];
+
+/** How to install the CLI by hand. */
+const INSTALL_HINT =
+  "download the goose CLI for your system from https://github.com/block/goose/releases/latest (Linux/macOS: curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash)";
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
-function getCliVersion(): string | null {
-  try {
-    const proc = Bun.spawnSync([CLI_BIN, "--version"], {
-      timeout: 5000,
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    if (proc.exitCode === 0) return proc.stdout.toString().trim();
-  } catch {
-    // Binary not found.
-  }
-  return null;
+function getCliVersion(): Promise<string | null> {
+  return cliVersion(CLI_COMMAND);
 }
 
 /**
- * Resolve the path the goose installer drops the binary into. The script
- * defaults to $HOME/.local/bin (honouring GOOSE_BIN_DIR if the operator set
- * it); that dir is rarely on the agent PATH yet, so we probe the explicit path
- * after install rather than relying on PATH resolution.
+ * Where `goose configure` writes its settings: `%APPDATA%\\Block\\goose\\config`
+ * on Windows, otherwise `$XDG_CONFIG_HOME/goose` (default `~/.config/goose`).
  */
-function gooseInstalledBin(): string | null {
-  const home = process.env["HOME"];
-  const binDir =
-    process.env["GOOSE_BIN_DIR"] || (home ? `${home}/.local/bin` : null);
-  if (!binDir) return null;
-  const candidate = `${binDir}/${platformExeName(CLI_COMMAND)}`;
-  try {
-    const proc = Bun.spawnSync([candidate, "--version"], {
-      timeout: 5000,
-      stdout: "ignore",
-      stderr: "ignore",
-    });
-    if (proc.exitCode === 0) return candidate;
-  } catch {
-    // Not present at the expected location.
+export function gooseConfigPath(host: VendorCliEnv): string {
+  if (host.platform === "win32") {
+    const appData = host.env.APPDATA || join(host.home, "AppData", "Roaming");
+    return join(appData, "Block", "goose", "config", "config.yaml");
   }
-  return null;
+  const base = host.env.XDG_CONFIG_HOME || join(host.home, ".config");
+  return join(base, "goose", "config.yaml");
 }
 
 /**
- * Install Goose via its official curl|bash script. The agent image ships curl
- * + bash but not npm, so a curl-script install is the runtime-resilient path.
- * `CONFIGURE=false` keeps it non-interactive and the default $HOME/.local/bin
- * target needs no sudo.
+ * The provider goose will use: GOOSE_PROVIDER in the agent's environment,
+ * else the `GOOSE_PROVIDER:` entry of its config file. Null when goose has
+ * not been configured, which makes every prompt fail.
  */
-function installGooseViaScript(): { ok: boolean; message: string } {
-  const curl = Bun.which("curl", { PATH: process.env.PATH });
-  const bash = Bun.which("bash", { PATH: process.env.PATH });
-  if (!curl || !bash) {
-    const missing = [!curl ? "curl" : null, !bash ? "bash" : null]
-      .filter(Boolean)
-      .join(" and ");
+export function gooseConfiguredProvider(host: VendorCliEnv): string | null {
+  const fromEnv = host.env.GOOSE_PROVIDER?.trim();
+  if (fromEnv) return fromEnv;
+  const text = host.readText?.(gooseConfigPath(host)) ?? null;
+  if (!text) return null;
+  const m =
+    /^GOOSE_PROVIDER:[ \t]*["']?([^"'#\r\n]+?)["']?[ \t]*(?:#.*)?$/m.exec(text);
+  return m?.[1]?.trim() || null;
+}
+
+/**
+ * Install/readiness state for the provider picker and `vibe ai list`
+ * (BOFF-33913): the CLI must run and have a model provider configured.
+ * A wrong API key still surfaces as an error with the next step when a
+ * prompt is sent.
+ */
+export async function providerReadiness(
+  host: VendorCliEnv = hostEnv(),
+): Promise<{
+  installed: boolean;
+  ready: boolean;
+  version?: string;
+  message: string;
+  nextStep?: string;
+}> {
+  const bin = resolveCli(CLI_COMMAND, host);
+  if (!bin) {
+    return {
+      installed: false,
+      ready: false,
+      message: `${DISPLAY} CLI (${CLI_COMMAND}) not found on PATH or in ~/.bun/bin.`,
+      nextStep: `Run \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites). By hand: ${INSTALL_HINT}`,
+    };
+  }
+  const version = await cliVersion(CLI_COMMAND, host);
+  if (!version) {
+    return {
+      installed: true,
+      ready: false,
+      message: `${DISPLAY} is installed at ${bin} but \`${CLI_COMMAND} --version\` failed.`,
+      nextStep: "Reinstall it with `vibe ai install goose`.",
+    };
+  }
+  const provider = gooseConfiguredProvider(host);
+  if (!provider) {
+    return {
+      installed: true,
+      ready: false,
+      version,
+      message: `${DISPLAY} ${version} is installed but has no model provider configured.`,
+      nextStep:
+        "Run `goose configure` in a terminal on this machine to choose a provider and model (or start the agent with GOOSE_PROVIDER, GOOSE_MODEL and that provider's API key), then press Check again.",
+    };
+  }
+  return {
+    installed: true,
+    ready: true,
+    version,
+    message: `${DISPLAY} ${version} (${provider})`,
+  };
+}
+
+const RELEASE = "https://github.com/block/goose/releases/download/stable";
+
+/**
+ * Release archives of the goose CLI per platform. Downloaded with the plugin
+ * SDK installer into ~/.boff/vibecontrols/tools/goose, so no bash, curl or
+ * sudo is needed, Windows included (BOFF-33913).
+ */
+export const GOOSE_DOWNLOADS: Partial<Record<ToolPlatform, BinaryDownload>> = {
+  "linux-x64": {
+    url: `${RELEASE}/goose-x86_64-unknown-linux-gnu.tar.gz`,
+    binaryWithinArchive: "goose",
+  },
+  "linux-arm64": {
+    url: `${RELEASE}/goose-aarch64-unknown-linux-gnu.tar.gz`,
+    binaryWithinArchive: "goose",
+  },
+  "darwin-x64": {
+    url: `${RELEASE}/goose-x86_64-apple-darwin.tar.gz`,
+    binaryWithinArchive: "goose",
+  },
+  "darwin-arm64": {
+    url: `${RELEASE}/goose-aarch64-apple-darwin.tar.gz`,
+    binaryWithinArchive: "goose",
+  },
+  "win32-x64": {
+    url: `${RELEASE}/goose-x86_64-pc-windows-msvc.zip`,
+    binaryWithinArchive: "goose-package/goose.exe",
+  },
+};
+
+export async function installCli(
+  install: typeof installBinary = installBinary,
+  platform: ToolPlatform = currentPlatform(),
+): Promise<InstallOutcome> {
+  if (!GOOSE_DOWNLOADS[platform]) {
     return {
       ok: false,
-      message:
-        `Cannot auto-install ${DISPLAY}: ${missing} not found on PATH. ` +
-        `Install ${missing}, or install manually: ` +
-        `curl -fsSL ${GOOSE_INSTALL_URL} | CONFIGURE=false bash`,
+      message: `There is no goose CLI build for ${platform}.`,
+      manual: INSTALL_HINT,
     };
   }
   try {
-    const proc = Bun.spawnSync(
-      ["bash", "-c", `curl -fsSL ${GOOSE_INSTALL_URL} | CONFIGURE=false bash`],
-      {
-        timeout: 180_000,
-        stdout: "pipe",
-        stderr: "pipe",
-        env: { ...(process.env as Record<string, string>), CONFIGURE: "false" },
-      },
-    );
-    if (proc.exitCode === 0) return { ok: true, message: "goose installed" };
-    return {
-      ok: false,
-      message:
-        proc.stderr.toString().trim() ||
-        proc.stdout.toString().trim() ||
-        `goose install script exited ${proc.exitCode}`,
-    };
+    const path = await install({
+      name: CLI_COMMAND,
+      downloads: GOOSE_DOWNLOADS,
+      platform,
+    });
+    return { ok: true, message: `installed ${path}`, manual: INSTALL_HINT };
   } catch (err) {
     return {
       ok: false,
-      message: err instanceof Error ? err.message : String(err),
+      message: `Downloading the goose CLI failed: ${err instanceof Error ? err.message : String(err)}.`,
+      manual: INSTALL_HINT,
     };
   }
 }
 
-function createPrereqsRoutes() {
+export function createPrereqsRoutes(
+  install: () => InstallOutcome | Promise<InstallOutcome> = installCli,
+  version: () => string | null | Promise<string | null> = getCliVersion,
+) {
   return new Elysia({ prefix: "/prereqs" })
-    .get("/status", () => {
-      const version = getCliVersion() ?? gooseInstalledBin();
+    .get("/status", async () => {
+      const found = await version();
       return {
-        satisfied: Boolean(version),
-        missing: version
+        satisfied: Boolean(found),
+        missing: found
           ? []
           : [
               {
                 name: CLI_COMMAND,
                 kind: CLI_INSTALL_KIND,
                 requiresSudo: false,
-                description: `${DISPLAY} CLI for CLI mode`,
+                description: `${DISPLAY} CLI. By hand: ${INSTALL_HINT}`,
               },
             ],
       };
     })
-    .post("/install", () => {
-      if (getCliVersion() || gooseInstalledBin())
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
-
-      const result = installGooseViaScript();
-      if (result.ok && (getCliVersion() || gooseInstalledBin()))
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
-      return {
-        ok: false,
-        installed: [],
-        pendingSudo: [],
-        errors: [
-          {
-            name: CLI_COMMAND,
-            message: result.ok
-              ? `${DISPLAY} install script reported success but the binary was not found. ` +
-                `Ensure $HOME/.local/bin (or GOOSE_BIN_DIR) is on PATH.`
-              : result.message,
-          },
-        ],
-      };
+    .post("/install", async () => {
+      if (await version())
+        return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
+      const outcome = await install();
+      if (outcome.ok && !(await version())) {
+        return prereqInstallResult(CLI_COMMAND, {
+          ok: false,
+          message: `${outcome.message} finished, but the ${CLI_COMMAND} command is still not found.`,
+          manual:
+            "add the folder it was installed to (for Bun: ~/.bun/bin) to PATH, then restart the agent with `vibe restart`",
+        });
+      }
+      return prereqInstallResult(CLI_COMMAND, outcome);
     });
 }
 

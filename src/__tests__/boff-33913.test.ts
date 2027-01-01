@@ -77,14 +77,15 @@ async function sendWithFakeCli(script: string) {
 describe("goose CLI arguments (BOFF-33913)", () => {
   it("runs one prompt quietly without a saved session", () => {
     const base = { name: "t", agentType: "goose" };
-    expect(CLI_ARGS_FN(base, "hi")).toEqual([
+    expect(CLI_ARGS_FN(base)).toEqual([
       "run",
       "--no-session",
       "--quiet",
-      "--text",
-      "hi",
+      "--instructions",
+      "-",
     ]);
-    expect(CLI_ARGS_FN({ ...base, model: "gpt-5" }, "hi")).toContain("--model");
+    expect(CLI_ARGS_FN({ ...base, model: "gpt-5" })).toContain("--model");
+    expect(CLI_ARGS_FN(base)).not.toContain("--text");
   });
 
   it("downloads the release binary for each platform, Windows included", async () => {
